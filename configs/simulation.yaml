@@ -1,0 +1,130 @@
+# ==============================================================================
+# FedMedAI: Multi-Strategy & Multi-Partition Simulation Configuration
+# ==============================================================================
+# This configuration file is the single source of truth for running automated FL
+# simulations with `python -m experiments.run_simulation`.
+#
+# Execution:
+#     python -m experiments.run_simulation
+#     (or custom config: python -m experiments.run_simulation --config configs/simulation.yaml)
+# ==============================================================================
+
+# --- Simulation Topology & Matrix Grid ---
+# Number of simulated clients participating in federated training
+num_clients: 12
+
+# Datasets to benchmark:
+# Available options: 'bloodmnist', 'pathmnist', 'organamnist'
+datasets:
+  - pathmnist
+
+# MedMNIST image resolution (28, 64, 128, or 224)
+img_size: 28
+
+# Non-IID data partition modes to benchmark:
+# Available options:
+#   - 'practical'    : Shards per class simulating clinical distribution imbalance (FedSLD ISBI 2022)
+#   - 'pathological' : Each client receives a small subset of classes (FedSLD ISBI 2022)
+#   - 'dirichlet_X.X': Dirichlet label distribution (e.g. dirichlet_0.3, dirichlet_0.1, dirichlet_1.0)
+partitions:
+  - practical
+
+# FL aggregation strategies to benchmark:
+# Available options:
+#   - 'fedavg'   : Vanilla Federated Averaging (McMahan et al., 2017)
+#   - 'fedprox'  : Proximal regularization for system heterogeneity (Li et al., 2020)
+#   - 'fedbn'    : Local Batch Normalization for domain/feature shift (Li et al., 2021)
+#   - 'scaffold' : Control variates for client drift (Karimireddy et al., 2020)
+#   - 'fedbns'   : FedBN + SCAFFOLD (Dual-Heterogeneity, alias: 'proposed')
+#   - 'fedsld'   : Shared Label Distribution with dynamic batch reweighting (Luo & Wu, IEEE ISBI 2022)
+#   - 'fedsol'   : Self-Centered Optimization with ExpSAM & reference model (Lee et al., CVPR 2024)
+#   - 'fedswitch': Stage-Switching Federated Learning with DP Histogram Estimation (Cacace et al., MICCAI 2026)
+strategies:
+  - fedbns
+
+# --- Training Hyperparameters ---
+rounds: 80                        # Total federated communication rounds
+local_epochs: 5                   # Local training epochs on each client per round
+batch_size: 256                   # Client training mini-batch size
+learning_rate: 0.01               # Base initial learning rate
+model: baseline_bn                # Architecture: 'baseline_bn', 'baseline', or 'mobilenet_v3_small'
+optimizer: sgd                   # Optimizer: 'adam', 'sgd', or 'adamw'
+momentum: 0.9                     # SGD momentum (0.0 for pure SGD)
+weight_decay: 0              
+seed: 42                          # Random seed for partition and initialization reproducibility
+
+# --- Data Augmentation (Training split only) ---
+augment: false                     # Toggle training data augmentation
+random_crop: false                 # Random crop with reflection padding
+random_flip: false                 # Random horizontal flip
+
+# --- Learning Rate (LR) Scheduling Mode ---
+# Options:
+#   'fixed'       : Constant learning rate across all rounds and clients
+#   'client_loss' : Server provides initial LR; each client independently reduces LR on local loss plateau
+#   'server_decay': Server computes global step decay every N rounds
+lr_mode: fixed
+
+# Settings for 'client_loss' mode:
+client_lr_patience: 2             # Local epochs without improvement before reducing LR
+client_lr_factor: 0.5             # Multiplicative factor of LR reduction
+client_lr_min: 0.000001           # Minimum learning rate lower bound
+
+# Settings for 'server_decay' mode:
+lr_decay_steps: 15                 # Decay learning rate every N rounds
+lr_decay_gamma: 0.5               # Multiplicative decay factor
+server_lr_min: 0.00001            # Minimum learning rate lower bound for server decay (prevents LR starvation)
+
+# --- Algorithm-Specific Hyperparameters ---
+proximal_mu: 0.01                 # FedProx proximal coefficient (0.0 = FedAvg)
+fedsld_epsilon: 1.0e-6            # FedSLD label skew smoothing epsilon
+fedsld_reduction: mean            # FedSLD loss reduction mode ('mean' or 'sum')
+
+# FedSOL
+fedsol_rho: 2.0                   # SAM perturbation radius rho (paper Table 4/5 default = 2.0)
+fedsol_target: head               # Perturbation target: 'head' (paper Sec 3.4 default) or 'all'
+fedsol_loss_type: kl              # Proximal discrepancy loss metric: 'kl' or 'l2'
+fedsol_temperature: 3.0           # Softmax temperature T for KL divergence
+fedsol_adaptive: false            # Adaptive perturbation radius
+
+# FedSwitch
+switch_round: null                # Fixed switching round R* (null = auto-computed via closed form, with 25% warm-up if m >= N)
+fedswitch_weighting_mode: bounded_sum # Aggregation weights: 'bounded_sum' (paper Eq. 6) or 'stratified'
+fedswitch_coverage: 0.9           # Target client coverage probability rho for closed-form R*
+fedswitch_epsilon: 1.0            # Differential Privacy budget epsilon for label histogram
+fedswitch_c_bound: 50             # Sensitivity clipping bound C for DP Laplace noise
+
+# Gradient Clipping
+clip_grad_norm: null              # Maximum L2 norm for gradient clipping (null = disabled)
+
+# --- Server Evaluation & Metrics Tracking ---
+server_eval: true                 # Centralized evaluation on global test set
+server_eval_every: 1              # Run server_eval every N rounds (1 = every round; final round always evaluated)
+server_eval_batch_size: 256       # Batch size for centralized server test DataLoader (default: 256)
+local_test: true                  # Partition test set across clients and track BMCTA/BTA (FedSLD metric)
+early_stop_patience: 0            # Rounds without improvement before stopping (0 = disabled)
+early_stop_metric: accuracy       # Target metric to monitor: 'accuracy' or 'loss'
+
+# --- Hardware, Multi-process & Resource Management ---
+device: auto                      # Compute device: 'auto', 'cuda', or 'cpu'
+device_type: pc                   # Hardware profile for client monitoring ('pc', 'jetson_orin', 'jetson_nano')
+pin_memory: true                  # Pinned host memory for faster CUDA data transfer
+num_workers: 0                    # DataLoader workers (0 is safest for multi-process simulation on Windows)
+client_cpu_threads: 1             # PyTorch CPU threads per client subprocess (avoids CPU oversubscription)
+
+# Client execution engine:
+#   'client.client'                : Parallel execution across all clients concurrently
+#   'experiments.simulation_client': Concurrent workers with serialized GPU training (workers still use host RAM)
+client_module: client.client
+
+# --- Network & Execution Control ---
+server_host: "127.0.0.1"          # Host address for FL server socket
+timeout_per_run: 0                # Maximum timeout in seconds per run (<=0 disables timeout)
+auto_partition: true              # Automatically generate missing partition JSON files if not present
+save_client_metrics: true         # Record per-client ping and epoch metrics CSVs
+auto_resume: false                # Skip latest_state.pt checkpoints in simulation (no mid-run disconnections)
+
+# --- Output & Logging ---
+output_dir: results/simulation    # Base directory for simulation run logs, summary CSVs, and plots
+name: null                        # Optional designated simulation run name (defaults to timestamp)
+generate_comparison_plots: true   # Generate cross-strategy accuracy/loss curves, bar charts, and heatmap

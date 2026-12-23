@@ -1,0 +1,66 @@
+# ==============================================================================
+# FedMedAI 3D Weight-Direction & Drift Study Configuration
+# OrganAMNIST 128x128 | MobileNetV3-Small | 12 Parallel Clients (client.client)
+# ==============================================================================
+
+name: organamnist_128_mobilenet_3d_study
+output_dir: results/simulation
+
+# Topology & Dataset
+num_clients: 12
+datasets:
+  - organamnist
+img_size: 128
+partitions:
+  - dirichlet_0.1
+strategies:
+  - fedavg
+  - fedbn
+  - scaffold
+  - fedbns
+
+# 3D Mechanistic Recording & Unbiased Ideal IID (FedAvg on Stratified IID)
+record_3d_metrics: true
+run_ideal_iid: true
+ideal_iid_seed: 123
+
+# Exact Training Hyperparameters
+rounds: 80
+local_epochs: 5
+batch_size: 64
+learning_rate: 0.01
+lr_mode: fixed
+model: mobilenet_v3_small
+optimizer: sgd
+momentum: 0.9
+weight_decay: 0
+seed: 42
+
+# Data Augmentation
+augment: false
+random_crop: false
+random_flip: false
+
+# Evaluation
+server_eval: true
+server_eval_every: 1
+server_eval_batch_size: 256
+local_test: true
+early_stop_patience: 0
+early_stop_metric: accuracy
+
+# Parallel Client Execution (exact FedMedAI simulation module)
+device: auto
+device_type: pc
+pin_memory: true
+num_workers: 0
+client_cpu_threads: 1
+client_module: client.client
+
+# Network & Logging
+server_host: "127.0.0.1"
+timeout_per_run: 0
+auto_partition: true
+save_client_metrics: true
+auto_resume: false
+generate_comparison_plots: true
