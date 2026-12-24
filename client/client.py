@@ -1578,6 +1578,8 @@ class FedMedAIClient(fl.client.NumPyClient):
             "num_samples": int(train_metrics["num_samples"]),
             "device_ipv4": str(self.device_ipv4),
             "device_type": str(self.device_type),
+            "cv_volatility": float(cv_volatility_val),
+            "bn_affine_cv_norm": float(bn_affine_cv_norm_val),
         }
         if self.eval_history and int(self.eval_history[-1].get("server_round", -1)) == int(server_round):
             return_metrics["eval_loss"] = float(self.eval_history[-1]["eval_loss"])

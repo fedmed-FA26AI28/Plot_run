@@ -255,12 +255,303 @@ def flatten_bn_stats_from_model(model: nn.Module) -> np.ndarray:
 # Build Compact Data Artifacts (CSV + JSON) from Recorded Simulation Runs
 # ──────────────────────────────────────────────────────────────────────────────
 
+def _load_cv_metrics_from_client_histories(strat_dir: Path) -> Dict[int, Tuple[float, float]]:
+    """Recover per-round mean (cv_volatility, bn_affine_cv_norm) from client_full_histories.json."""
+    hist_path = strat_dir / "client_full_histories.json"
+    if not hist_path.is_file():
+        return {}
+    try:
+        payload = json.loads(hist_path.read_text(encoding="utf-8"))
+        histories = payload.get("histories", payload)
+        if not isinstance(histories, dict):
+            return {}
+        by_r_vol: Dict[int, List[float]] = {}
+        by_r_bn: Dict[int, List[float]] = {}
+        for hist in histories.values():
+            if not isinstance(hist, list):
+                continue
+            for rec in hist:
+                if not isinstance(rec, dict):
+                    continue
+                r = int(rec.get("server_round", rec.get("round", 0)))
+                if r < 1:
+                    continue
+                if "cv_volatility" in rec:
+                    by_r_vol.setdefault(r, []).append(float(rec["cv_volatility"]))
+                if "bn_affine_cv_norm" in rec:
+                    by_r_bn.setdefault(r, []).append(float(rec["bn_affine_cv_norm"]))
+        out: Dict[int, Tuple[float, float]] = {}
+        for r in sorted(set(by_r_vol.keys()) | set(by_r_bn.keys())):
+            v = float(np.mean(by_r_vol[r])) if r in by_r_vol else 0.0
+            b = float(np.mean(by_r_bn[r])) if r in by_r_bn else 0.0
+            out[r] = (v, b)
+        return out
+    except Exception:
+        return {}
+
+
+def _backfill_round_metrics_csv_cv(part_dir: Path, out_dir: Path) -> bool:
+    """Backfill cv_volatility and bn_affine_cv_norm in round_metrics.csv if missing on early rounds."""
+    csv_path = out_dir / "round_metrics.csv"
+    if not csv_path.is_file():
+        return False
+    with csv_path.open("r", encoding="utf-8", newline="") as f:
+        reader = csv.DictReader(f)
+        fieldnames = reader.fieldnames
+        rows = list(reader)
+    if not fieldnames or "cv_volatility" not in fieldnames:
+        return False
+
+    disp_to_key = {disp: s_key for s_key, disp in STRAT_LIST}
+    updated = False
+    for disp in ("SCAFFOLD", "FedBNS"):
+        s_key = disp_to_key[disp]
+        m_rows = [r for r in rows if r["method"] == disp and int(r["round"]) >= 1]
+        if len(m_rows) < 2:
+            continue
+        early_nonzero = any(abs(float(r.get("cv_volatility", 0.0))) > 1e-12 for r in m_rows[:-1])
+        if early_nonzero:
+            continue
+        cv_map = _load_cv_metrics_from_client_histories(part_dir / s_key)
+        if not cv_map:
+            continue
+        for r in m_rows:
+            rd = int(r["round"])
+            if rd in cv_map:
+                v, b = cv_map[rd]
+                r["cv_volatility"] = f"{v:.6f}"
+                r["bn_affine_cv_norm"] = f"{b:.6f}"
+                updated = True
+
+    if updated:
+        with csv_path.open("w", encoding="utf-8", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(rows)
+        print(f"[Backfill] Restored full per-round CV metrics from client_full_histories.json -> {csv_path}", flush=True)
+    return updated
+
+
+def _resolve_ideal_run_dir(
+    ds_dir: Path,
+    dataset: str,
+    ideal_dir: Optional[Path] = None,
+) -> Optional[Path]:
+    """Locate an Ideal IID run directory containing trajectory_3d/trajectory_round_metrics.json."""
+    candidates: List[Path] = []
+    if ideal_dir is not None:
+        base = Path(ideal_dir)
+        candidates.extend([
+            base,
+            base / "fedavg",
+            base / "ideal_iid" / "fedavg",
+            base / dataset / "ideal_iid" / "fedavg",
+        ])
+        if base.is_dir():
+            for tdir in sorted(base.rglob("trajectory_3d")):
+                candidates.append(tdir.parent)
+    candidates.append(ds_dir / "ideal_iid" / "fedavg")
+
+    seen = set()
+    for c in candidates:
+        c_res = c.resolve() if c.exists() else c
+        if c_res in seen:
+            continue
+        seen.add(c_res)
+        if (c / "trajectory_3d" / "trajectory_round_metrics.json").is_file():
+            return c
+    return None
+
+
+def _extract_non_bn_vector_from_ckpt(ckpt_path: Path, model_name: str, num_classes: int, img_size: int) -> np.ndarray:
+    model = get_model(model_name, num_classes=num_classes, input_size=(img_size, img_size))
+    bn_keys = {k for k in model.state_dict().keys() if is_bn_key(model, k)}
+    non_bn_param_keys = [k for k, p in model.named_parameters() if p.requires_grad and k not in bn_keys]
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    for field in ("model_state_dict", "shared_state_dict", "state_dict"):
+        if isinstance(ckpt, dict) and field in ckpt:
+            sd = ckpt[field]
+            break
+    else:
+        sd = ckpt
+    return np.concatenate([sd[k].detach().cpu().numpy().astype(np.float64).reshape(-1) for k in non_bn_param_keys])
+
+
+def merge_ideal_into_existing_artifacts(
+    ds_dir: Path,
+    partition_mode: str,
+    out_dir: Path,
+    ideal_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Merge a separately-run Ideal IID folder into existing plots_3d artifacts (zero retraining).
+
+    - Always updates round_metrics.csv and partition_counts.json with Ideal IID.
+    - If plots_3d/pca_basis_r{T}.npz exists, projects Ideal IID (full .dat trajectory or final_model.pth goal)
+      into the exact (u1, u2, u3) 3D weight-direction space!
+    """
+    wd_files = sorted(out_dir.glob("client_weight_directions_r*.json"))
+    if not wd_files:
+        raise FileNotFoundError(f"No client_weight_directions_r*.json found in {out_dir}")
+    wd_path = wd_files[-1]
+    wd_data = json.loads(wd_path.read_text(encoding="utf-8"))
+    dataset = str(wd_data["dataset"])
+    img_size = int(wd_data.get("img_size", 128))
+    model_name = str(wd_data.get("model", "mobilenet_v3_small"))
+    n_clients = int(wd_data["num_clients"])
+    rounds = int(wd_data["rounds"])
+    top4 = [int(c) for c in wd_data["top4_client_ids"]]
+    stage_order = list(wd_data.get("stage_order", ["Stem", "Early (B1-4)", "Mid (B5-8)", "Late (B9-12)", "Classifier"]))
+    num_classes = len(INFO.get(dataset.lower(), {}).get("label", {})) or 11
+
+    ideal_run = _resolve_ideal_run_dir(ds_dir=ds_dir, dataset=dataset, ideal_dir=ideal_dir)
+    if ideal_run is None:
+        raise FileNotFoundError(f"Could not find Ideal IID trajectory_3d under {ideal_dir or ds_dir}")
+
+    ideal_tdir = ideal_run / "trajectory_3d"
+    ideal_meta = json.loads((ideal_tdir / "trajectory_round_metrics.json").read_text(encoding="utf-8"))
+
+    # Verify w0 exact match against Non-IID study
+    ref_w0_path = ds_dir / partition_mode / "fedavg" / "trajectory_3d" / "w0.npy"
+    id_w0_path = ideal_tdir / "w0.npy"
+    if ref_w0_path.is_file() and id_w0_path.is_file():
+        diff_w0 = float(np.max(np.abs(np.load(ref_w0_path) - np.load(id_w0_path))))
+        print(f"[Ideal-Merge] w0 max_abs_diff vs Non-IID study: {diff_w0:.3e}", flush=True)
+        if diff_w0 > 1e-4:
+            print("[WARNING] Ideal IID w0 differs from Non-IID study w0! Ensure both runs used the same seed.", flush=True)
+
+    # 1. Update round_metrics.csv with Ideal_IID rows (replacing any prior Ideal_IID rows)
+    csv_path = out_dir / "round_metrics.csv"
+    if csv_path.is_file():
+        with csv_path.open("r", encoding="utf-8", newline="") as f:
+            reader = csv.DictReader(f)
+            fieldnames = reader.fieldnames or []
+            existing_rows = [r for r in reader if r.get("method") != "Ideal_IID"]
+        new_rows = []
+        for st in ideal_meta["stats"][: rounds + 1]:
+            sd_map = st.get("stage_drifts", {})
+            row = {
+                "method": "Ideal_IID",
+                "round": str(st["round"]),
+                "mean_local_acc_pct": f"{st.get('mean_local_acc_pct', 0.0):.4f}",
+                "weighted_local_acc_pct": f"{st.get('weighted_local_acc_pct', 0.0):.4f}",
+                "worst_client_acc_pct": f"{st.get('worst_client_acc_pct', 0.0):.4f}",
+                "mean_local_loss": f"{st.get('mean_local_loss', 0.0):.6f}",
+                "mean_drift": f"{st.get('mean_drift', 0.0):.6f}",
+                "mean_angle_deg": f"{st.get('mean_angle_deg', 0.0):.4f}",
+                "update_coherence": f"{st.get('update_coherence', 1.0):.6f}",
+                "srv_step_norm": f"{st.get('srv_step_norm', 0.0):.6f}",
+                "bn_reset_shock": f"{st.get('bn_reset_shock', 0.0):.6f}",
+                "cv_volatility": f"{st.get('cv_volatility', 0.0):.6f}",
+                "bn_affine_cv_norm": f"{st.get('bn_affine_cv_norm', 0.0):.6f}",
+            }
+            for i, st_name in enumerate(stage_order):
+                row[f"stage_{i}"] = f"{sd_map.get(st_name, 0.0):.6f}"
+            new_rows.append(row)
+        with csv_path.open("w", encoding="utf-8", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(existing_rows + new_rows)
+        print(f"[Ideal-Merge] Merged Ideal_IID ({len(new_rows)} rounds) -> {csv_path}", flush=True)
+
+    # 2. Update partition_counts.json if Ideal IID partition JSON exists
+    pc_path = out_dir / "partition_counts.json"
+    id_part_str = str(ideal_meta.get("partition_path", ""))
+    id_part_cands = [Path(id_part_str), PROJECT_ROOT / id_part_str] if id_part_str else []
+    id_part_file = next((p for p in id_part_cands if p.is_file()), None)
+    if pc_path.is_file() and id_part_file is not None:
+        pc = json.loads(pc_path.read_text(encoding="utf-8"))
+        pdata = json.loads(id_part_file.read_text(encoding="utf-8"))
+        tr_mat, ev_mat = [], []
+        for cid in range(n_clients):
+            cobj = pdata["clients"][str(cid)]
+            cd = cobj.get("class_distribution", {})
+            tr_mat.append([int(cd.get(str(k), 0)) for k in range(num_classes)])
+            tcd = cobj.get("test_class_distribution", {})
+            ev_mat.append([int(tcd.get(str(k), 0)) for k in range(num_classes)])
+        pc["ideal_iid"] = {"train": tr_mat, "eval": ev_mat}
+        pc_path.write_text(json.dumps(pc, indent=2), encoding="utf-8")
+        print(f"[Ideal-Merge] Updated ideal_iid counts -> {pc_path}", flush=True)
+
+    # 3. Project Ideal IID into saved 3D PCA basis (if pca_basis_r{T}.npz exists!)
+    id_total_rounds = int(ideal_meta.get("total_rounds", rounds))
+    d_w = int(ideal_meta["d_w"])
+    has_dat = (ideal_tdir / "srv_ws.dat").is_file() and (ideal_tdir / "client_ws.dat").is_file()
+    final_pth = ideal_run / "final_model.pth"
+    w_ideal_final = _extract_non_bn_vector_from_ckpt(final_pth, model_name, num_classes, img_size) if final_pth.is_file() else None
+
+    projected_any_3d = False
+    for target_r in wd_data.get("snapshot_rounds", [rounds]):
+        basis_path = out_dir / f"pca_basis_r{int(target_r)}.npz"
+        if not basis_path.is_file():
+            continue
+        b = np.load(basis_path)
+        u1 = b["u1"].astype(np.float64)
+        u2 = b["u2"].astype(np.float64)
+        u3 = b["u3"].astype(np.float64)
+        w0_f64 = b["w0"].astype(np.float64)
+        U_mat = np.column_stack([u1, u2, u3])
+        snap = wd_data["snapshots"][f"r{int(target_r)}"]
+
+        if has_dat:
+            srv_mm = np.memmap(ideal_tdir / "srv_ws.dat", dtype=np.float32, mode="r", shape=(id_total_rounds + 1, d_w))
+            cli_mm = np.memmap(ideal_tdir / "client_ws.dat", dtype=np.float32, mode="r", shape=(n_clients, id_total_rounds + 1, d_w))
+            g3 = np.zeros((int(target_r) + 1, 3), dtype=np.float64)
+            for r_i in range(int(target_r) + 1):
+                g3[r_i] = (srv_mm[r_i].astype(np.float64) - w0_f64) @ U_mat
+            cs3 = []
+            for cid in range(n_clients):
+                c_arr = np.zeros((int(target_r) + 1, 3), dtype=np.float64)
+                for r_i in range(int(target_r) + 1):
+                    c_arr[r_i] = (cli_mm[cid, r_i].astype(np.float64) - w0_f64) @ U_mat
+                cs3.append(c_arr)
+            del srv_mm, cli_mm
+
+            stats_s = ideal_meta["stats"][: int(target_r) + 1]
+            proj_drifts_top4 = [
+                float(np.mean([np.linalg.norm(cs3[cid][r_i, 1:] - g3[r_i, 1:]) for cid in top4]))
+                for r_i in range(int(target_r) + 1)
+            ]
+            half = max(1, int(target_r) // 2 + 1)
+            snap["methods"]["ideal_iid"] = {
+                "global": g3.tolist(),
+                "clients": [c.tolist() for c in cs3],
+                "round_stats": stats_s,
+                "proj_drifts_top4": proj_drifts_top4,
+                "late_drift_all12": float(np.mean([st["mean_drift"] for st in stats_s[half:]])),
+                "late_drift_top4": float(np.mean([np.mean([st["client_drifts"][c] for c in top4]) for st in stats_s[half:]])),
+                "late_coherence": float(np.mean([st["update_coherence"] for st in stats_s[half:]])),
+            }
+            snap["ideal_goal_end"] = g3[-1].tolist()
+            projected_any_3d = True
+            print(f"[Ideal-Merge] Projected full Ideal IID trajectory into R{target_r} PCA basis -> Goal={np.round(g3[-1], 3)}", flush=True)
+        elif int(target_r) == rounds and w_ideal_final is not None:
+            g_end_id = (w_ideal_final - w0_f64) @ U_mat
+            snap["ideal_goal_end"] = g_end_id.tolist()
+            projected_any_3d = True
+            print(f"[Ideal-Merge] Projected Ideal IID final_model.pth into R{target_r} PCA basis -> Goal={np.round(g_end_id, 3)}", flush=True)
+
+    if projected_any_3d:
+        wd_path.write_text(json.dumps(wd_data, indent=2), encoding="utf-8")
+        print(f"[Ideal-Merge] Updated 3D JSON with Ideal IID goal -> {wd_path}", flush=True)
+    else:
+        print(
+            "[Ideal-Merge] Notice: No saved pca_basis_r*.npz found in plots_3d/, so 3D (u2, u3) Ideal Goal projection "
+            "requires running the full study once with the patched analyze_3d_study.py (which saves pca_basis_r*.npz).",
+            flush=True,
+        )
+
+    bn_path = out_dir / f"paths_bn_r{rounds}.json"
+    bn_raw = json.loads(bn_path.read_text(encoding="utf-8")) if bn_path.exists() else build_bn_payload_without_ideal(ds_dir / partition_mode, wd_data, out_dir)
+    return {"wd_data": wd_data, "bn_raw": bn_raw, "stage_order": stage_order}
+
+
 def build_analysis_artifacts(
     ds_dir: Path,
     partition_mode: str,
     out_dir: Path,
     pca_block_size: int = 32,
     keep_cache: bool = False,
+    ideal_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
     part_dir = ds_dir / partition_mode
@@ -273,12 +564,25 @@ def build_analysis_artifacts(
         if not mpath.exists():
             raise FileNotFoundError(f"Missing 3D trajectory metrics at {mpath}. Run with --record_3d_metrics.")
         traj_dirs[s_key] = tdir
-        metas[s_key] = json.loads(mpath.read_text(encoding="utf-8"))
+        meta_obj = json.loads(mpath.read_text(encoding="utf-8"))
+        if s_key in ("scaffold", "fedbns"):
+            stats_list = meta_obj.get("stats", [])
+            early_nz = any(abs(float(st.get("cv_volatility", 0.0))) > 1e-12 for st in stats_list[1:-1])
+            if not early_nz:
+                cv_map = _load_cv_metrics_from_client_histories(part_dir / s_key)
+                if cv_map:
+                    for st in stats_list:
+                        rd = int(st.get("round", 0))
+                        if rd in cv_map:
+                            st["cv_volatility"], st["bn_affine_cv_norm"] = cv_map[rd]
+        metas[s_key] = meta_obj
 
-    ideal_tdir = ds_dir / "ideal_iid" / "fedavg" / "trajectory_3d"
-    ideal_model_path = ds_dir / "ideal_iid" / "fedavg" / "final_model.pth"
+    ideal_run_dir = _resolve_ideal_run_dir(ds_dir=ds_dir, dataset=ds_dir.name, ideal_dir=ideal_dir)
+    ideal_tdir = (ideal_run_dir / "trajectory_3d") if ideal_run_dir is not None else (ds_dir / "ideal_iid" / "fedavg" / "trajectory_3d")
+    ideal_model_path = (ideal_run_dir / "final_model.pth") if ideal_run_dir is not None else (ds_dir / "ideal_iid" / "fedavg" / "final_model.pth")
     has_ideal = (ideal_tdir / "trajectory_round_metrics.json").exists()
     if has_ideal:
+        print(f"[Ideal] Using Ideal IID run: {ideal_tdir.parent}", flush=True)
         traj_dirs["ideal_iid"] = ideal_tdir
         metas["ideal_iid"] = json.loads((ideal_tdir / "trajectory_round_metrics.json").read_text(encoding="utf-8"))
 
@@ -422,6 +726,16 @@ def build_analysis_artifacts(
             target_r=target_r,
             block_size=pca_block_size,
         )
+        # Persist compact (~18 MB) 3D PCA basis so separately-run Ideal IID folders can be projected even after .dat cleanup
+        np.savez_compressed(
+            out_dir / f"pca_basis_r{target_r}.npz",
+            u1=u1.astype(np.float32),
+            u2=u2.astype(np.float32),
+            u3=u3.astype(np.float32),
+            w0=w0.astype(np.float32),
+            var_u2_pct=np.float64(var_u2),
+            var_u3_pct=np.float64(var_u3),
+        )
         U_mat = np.column_stack([u1, u2, u3]).astype(np.float64)
 
         methods_snap = {}
@@ -465,6 +779,7 @@ def build_analysis_artifacts(
             "var_u3_pct": var_u3,
             "var_2d_pct": var_u2 + var_u3,
             "methods": methods_snap,
+            **({"ideal_goal_end": methods_snap["ideal_iid"]["global"][-1]} if "ideal_iid" in methods_snap else {}),
         }
 
     wd_payload = {
@@ -597,6 +912,9 @@ def build_analysis_artifacts(
         (out_dir / f"paths_bn_r{completed_rounds}.json").write_text(
             json.dumps(bn_payload, indent=2), encoding="utf-8"
         )
+
+    if bn_payload is None and d_b > 0:
+        bn_payload = build_bn_payload_without_ideal(part_dir=part_dir, wd_data=wd_payload, out_dir=out_dir)
 
     # 6. Clean up large temporary float32 `.dat` weight memmaps unless --keep-cache is passed
     if not keep_cache:
@@ -854,6 +1172,7 @@ def plot_3d_weight_directions(
     elev: int = 23,
     azim: int = -118,
     out_override: Optional[Path] = None,
+    show_ideal_panel: bool = True,
 ) -> None:
     snap = wd_data["snapshots"][f"r{target_round}"]
     methods = snap["methods"]
@@ -864,7 +1183,20 @@ def plot_3d_weight_directions(
     n_clients = int(wd_data["num_clients"])
     ds_title = _dataset_title(wd_data["dataset"], int(wd_data.get("img_size", 128)))
 
-    all_pts = np.vstack([np.vstack([m["global"]] + [m["clients"][cid] for cid in top4]) for m in methods.values()])
+    has_ideal_method = "ideal_iid" in methods
+    has_ideal = has_ideal_method and show_ideal_panel
+    g_ideal_end: Optional[np.ndarray] = None
+    if "ideal_goal_end" in snap and snap["ideal_goal_end"] is not None:
+        g_ideal_end = np.array(snap["ideal_goal_end"], dtype=np.float64)
+    elif has_ideal_method:
+        g_ideal_end = np.array(methods["ideal_iid"]["global"][-1], dtype=np.float64)
+    has_goal_dir = g_ideal_end is not None
+
+    plot_method_keys = ["fedavg", "fedbn", "scaffold", "fedbns"] + (["ideal_iid"] if has_ideal else [])
+    all_pts = np.vstack([
+        np.vstack([methods[k]["global"]] + [methods[k]["clients"][cid] for cid in top4])
+        for k in plot_method_keys
+    ])
     x_min = min(-0.35, float(np.min(all_pts[:, 0])) - 0.25)
     x_max = max(float(np.max(all_pts[:, 0])) * 1.15, 0.8)
     y_min = float(np.min(all_pts[:, 1])) - 0.30
@@ -873,12 +1205,22 @@ def plot_3d_weight_directions(
     z_max = float(np.max(all_pts[:, 2])) + 0.38
     z_span = max(z_max - z_min, 1e-4)
 
+    u_ideal: Optional[np.ndarray] = None
+    ray_tip: Optional[np.ndarray] = None
     max_r_yz = 0.0
-    for m in methods.values():
-        g_end = np.array(m["global"][-1])
+    for k in plot_method_keys:
+        m = methods[k]
+        g_end_k = np.array(m["global"][-1])
         for cid in top4:
             c_end = np.array(m["clients"][cid][-1])
-            max_r_yz = max(max_r_yz, float(np.linalg.norm(c_end[1:] - g_end[1:])))
+            max_r_yz = max(max_r_yz, float(np.linalg.norm(c_end[1:] - g_end_k[1:])))
+    if has_goal_dir and g_ideal_end is not None:
+        u_ideal = g_ideal_end / max(float(np.linalg.norm(g_ideal_end)), 1e-12)
+        ray_tip = (x_max * 0.91 / max(float(u_ideal[0]), 1e-12)) * u_ideal
+        for k in plot_method_keys:
+            g_e = np.array(methods[k]["global"][-1], dtype=np.float64)
+            ray_at_x = (g_e[0] / max(float(u_ideal[0]), 1e-12)) * u_ideal
+            max_r_yz = max(max_r_yz, float(np.linalg.norm(ray_at_x[1:] - g_e[1:])))
     inset_lim = max(max_r_yz * 1.38, 0.15)
 
     if target_round >= 60:
@@ -897,7 +1239,6 @@ def plot_3d_weight_directions(
         spine_arrows = [target_round] if target_round >= 2 else []
         dot_step = 1
 
-    has_ideal = "ideal_iid" in methods
     if has_ideal:
         fig = plt.figure(figsize=(24.2, 15.0), dpi=220)
         configs = [
@@ -959,7 +1300,10 @@ def plot_3d_weight_directions(
         ax.plot([0.0, 0.0], [0.0, 0.0], [zf, 0.0], color=C_AXIS, lw=1.15, alpha=0.65, zorder=4)
         add_arrow3d(ax, [0.0, 0.0, 0.0], [0.0, 0.0, z_max * 0.96], C_AXIS, lw=1.35, mut=11.0, alpha=0.85, zorder=4)
 
-        ax.text(x_max * 0.99, 0.0, 0.10, "$x$ (Global Progress $u_1$)", fontsize=8.0, fontweight="bold", color="#334155", ha="left", va="bottom")
+        if azim >= -100:
+            ax.text(x_max * 0.90, 0.0, 0.14 * z_span, "$x$ (Global Progress $u_1$)", fontsize=8.0, fontweight="bold", color="#334155", ha="center", va="bottom")
+        else:
+            ax.text(x_max * 0.96, 0.0, 0.09 * z_span, "$x$ (Global Progress $u_1$)", fontsize=8.0, fontweight="bold", color="#334155", ha="left", va="bottom")
         ax.text(-0.22, y_max * 0.98, -0.05 if elev >= 30 else 0.08, f"$y$ (Top-4 Drift $u_2$, {var_u2:.0f}%)",
                 fontsize=7.8, fontweight="bold", color="#334155", ha="right", va="bottom")
         ax.text(0.0, 0.0, z_max * 1.05, f"$z$ (Top-4 Drift $u_3$, {var_u3:.0f}%)",
@@ -1004,6 +1348,32 @@ def plot_3d_weight_directions(
         ax.scatter([g_end[0]], [g_end[1]], [g_end[2]], color="white", marker="s", edgecolors="#0F172A", lw=1.25, s=185, zorder=28, depthshade=False)
         ax.scatter([g_end[0]], [g_end[1]], [g_end[2]], color=C_GLOB, marker="s", edgecolors="white", lw=1.3, s=118, zorder=29, depthshade=False)
 
+        goal_ang_deg = 0.0
+        d_ideal_yz = np.zeros(2, dtype=np.float64)
+        if has_goal_dir and g_ideal_end is not None and u_ideal is not None and ray_tip is not None:
+            g_norm = max(float(np.linalg.norm(g_end)), 1e-12)
+            goal_ang_deg = float(np.degrees(np.arccos(np.clip(np.dot(g_end / g_norm, u_ideal), -1.0, 1.0))))
+            ray_at_x = (g_end[0] / max(float(u_ideal[0]), 1e-12)) * u_ideal
+            d_ideal_yz = ray_at_x[1:] - g_end[1:]
+            ax.plot([0.0, g_ideal_end[0]], [0.0, g_ideal_end[1]], [0.0, g_ideal_end[2]],
+                    color=C_GOAL, lw=2.0, ls="--", alpha=0.88, zorder=19)
+            add_arrow3d(ax, g_ideal_end, ray_tip, C_GOAL, lw=2.0, mut=13.0, alpha=0.92, ls="--", zorder=25)
+            ax.plot([g_ideal_end[0], g_ideal_end[0]], [g_ideal_end[1], g_ideal_end[1]], [zf, g_ideal_end[2]],
+                    color=C_GOAL, lw=0.85, ls=":", alpha=0.55, zorder=5)
+            ax.scatter([g_ideal_end[0]], [g_ideal_end[1]], [zf], color=C_GOAL, s=16, alpha=0.55, zorder=5, depthshade=False)
+            ax.scatter([g_ideal_end[0]], [g_ideal_end[1]], [g_ideal_end[2]],
+                       color=C_GOAL, marker="*", edgecolors="#0F172A", lw=0.85, s=240, zorder=31, depthshade=False)
+            lbl_pos = (ray_tip[0] + 0.02 * x_max, ray_tip[1], ray_tip[2] + 0.16 * z_span)
+            ax.plot([ray_tip[0], lbl_pos[0]], [ray_tip[1], lbl_pos[1]], [ray_tip[2], lbl_pos[2] - 0.02 * z_span],
+                    color=C_GOAL, lw=0.85, ls=":", alpha=0.78, zorder=26)
+            ax.text(
+                lbl_pos[0], lbl_pos[1], lbl_pos[2],
+                f"Ideal R{target_round} Goal Dir",
+                fontsize=6.9, fontweight="bold", color="#15803D", ha="center", va="bottom",
+                bbox=dict(boxstyle="round,pad=0.16", facecolor="#F0FDF4", edgecolor="#86EFAC", lw=0.85, alpha=0.95),
+                zorder=32,
+            )
+
         yz_rel = np.array([c_pts_list[s][-1, 1:] - g_end[1:] for s in range(4)])
         ang_order = np.argsort(np.arctan2(yz_rel[:, 1], yz_rel[:, 0]))
         hull_pts = np.array([c_pts_list[s][-1] for s in ang_order])
@@ -1030,9 +1400,10 @@ def plot_3d_weight_directions(
         )
         line2 = (
             f"Top-4 (C{top4[0]},C{top4[1]},C{top4[2]},C{top4[3]}): R{target_round} Drift = {end_top4_drift:.3f}  |  "
-            f"Late = {late_top4:.3f}  |  Fan r_yz = {r_proj_end:.3f}  |  Angle = {st_end['mean_angle_deg']:.1f}°  |  Coh = {late_coh:.3f}"
+            f"Late = {late_top4:.3f}  |  Fan r_yz = {r_proj_end:.3f}  |  Coh = {late_coh:.3f}"
         )
-        line3 = f"R{target_round}  ■ G {fmt_pt(g_end)} | {TOP4_SYMS[0]} C{top4[0]} {fmt_pt(c_pts_list[0][-1])} | {TOP4_SYMS[1]} C{top4[1]} {fmt_pt(c_pts_list[1][-1])}"
+        goal_tag = f" [Goal ∠={goal_ang_deg:.2f}°]" if has_goal_dir else ""
+        line3 = f"R{target_round}  ■ G {fmt_pt(g_end)}{goal_tag} | {TOP4_SYMS[0]} C{top4[0]} {fmt_pt(c_pts_list[0][-1])} | {TOP4_SYMS[1]} C{top4[1]} {fmt_pt(c_pts_list[1][-1])}"
         line4 = f"{TOP4_SYMS[2]} C{top4[2]} {fmt_pt(c_pts_list[2][-1])} | {TOP4_SYMS[3]} C{top4[3]} {fmt_pt(c_pts_list[3][-1])}"
         note = f"{line1}\n{line2}\n{line3}\n{line4}"
 
@@ -1041,9 +1412,9 @@ def plot_3d_weight_directions(
         ax.text2D(0.50, 0.004, note, transform=ax.transAxes, ha="center", va="bottom",
                   fontsize=6.4 if has_ideal else 7.2, fontweight="bold", color="#0F172A", linespacing=1.32, bbox=CARD)
 
-        in_w, in_h = (0.088, 0.122) if has_ideal else (0.124, 0.124)
+        in_w, in_h = (0.088, 0.122) if has_ideal else (0.122, 0.122)
         in_x = rect[0] + rect[2] - in_w - (0.008 if has_ideal else 0.012)
-        in_y = rect[1] + (0.115 if has_ideal else 0.105)
+        in_y = rect[1] + (0.095 if has_ideal else 0.080)
         ax_in = fig.add_axes([in_x, in_y, in_w, in_h])
         ax_in.set_facecolor("#F8FAFC")
         ax_in.set_aspect("equal", adjustable="box")
@@ -1069,11 +1440,17 @@ def plot_3d_weight_directions(
             if norm_v > inset_lim * 0.10:
                 ax_in.text(d_yz[0] + 0.17 * inset_lim * (d_yz[0] / norm_v), d_yz[1] + 0.17 * inset_lim * (d_yz[1] / norm_v),
                            f"C{cid}", fontsize=6.8, fontweight="bold", color=col, ha="center", va="center", zorder=8)
-        if r_proj_end < inset_lim * 0.12:
-            ax_in.text(0.50, 0.16, "All 4 converged\nonto Global!", transform=ax_in.transAxes,
-                       fontsize=6.8, fontweight="bold", color="#15803D", ha="center", va="center",
-                       bbox=dict(boxstyle="round,pad=0.16", facecolor="#F0FDF4", edgecolor="#86EFAC", lw=0.8), zorder=9)
         ax_in.scatter([0.0], [0.0], color=C_GLOB, marker="s", edgecolors="white", lw=0.8, s=42, zorder=7)
+        if has_goal_dir:
+            g_off = float(np.linalg.norm(d_ideal_yz))
+            if g_off > inset_lim * 0.04:
+                ax_in.plot([0.0, d_ideal_yz[0]], [0.0, d_ideal_yz[1]],
+                           color=C_GOAL, lw=1.25, ls="--", alpha=0.85, zorder=7)
+            ax_in.scatter([d_ideal_yz[0]], [d_ideal_yz[1]], color=C_GOAL, marker="*",
+                          edgecolors="#0F172A", lw=0.65, s=115, zorder=8)
+            if g_off > inset_lim * 0.12:
+                ax_in.text(d_ideal_yz[0] - 0.06 * inset_lim, d_ideal_yz[1] + 0.18 * inset_lim, "Goal",
+                           fontsize=6.4, fontweight="bold", color="#15803D", ha="center", va="center", zorder=9)
         ax_in.set_title(f"R{target_round} Top-4 $(y,z)$ Drift Fan\nMean $r_{{yz}}$ = {r_proj_end:.3f}", fontsize=7.25, fontweight="bold", color="#0F172A", pad=3)
         ax_in.text(0.96, 0.04, "$+y→$", transform=ax_in.transAxes, fontsize=6.2, color="#64748B", ha="right", va="bottom")
         ax_in.text(0.04, 0.96, "$↑+z$", transform=ax_in.transAxes, fontsize=6.2, color="#64748B", ha="left", va="top")
@@ -1082,7 +1459,7 @@ def plot_3d_weight_directions(
         ax_tbl = fig.add_axes([0.678, 0.070, 0.304, 0.360])
         ax_tbl.axis("off")
         ax_tbl.set_title(f"R{target_round} Summary Comparison", fontsize=11.0, fontweight="bold", color="#0F172A", pad=10)
-        col_labels = ["Method", "Acc (%)", "Loss", f"R{target_round} Drift", "Late Drift", "Fan r_yz", "Late Coh"]
+        col_labels = ["Method", "Acc (%)", "Loss", f"R{target_round} Drift", "Late Drift", "Fan r_yz", "Late Coh", "Goal ∠"]
         table_rows, row_colors = [], []
         for k_row, lbl_row, bg in [
             ("fedavg", "FedAvg", "#F8FAFC"),
@@ -1093,6 +1470,10 @@ def plot_3d_weight_directions(
         ]:
             mm = methods[k_row]
             st_r = mm["round_stats"][-1]
+            g_r = np.array(mm["global"][-1], dtype=np.float64)
+            ang_r = float(np.degrees(np.arccos(np.clip(
+                np.dot(g_r / max(float(np.linalg.norm(g_r)), 1e-12), u_ideal), -1.0, 1.0
+            )))) if u_ideal is not None else 0.0
             table_rows.append([
                 lbl_row,
                 f"{st_r['mean_local_acc_pct']:.2f}",
@@ -1101,12 +1482,13 @@ def plot_3d_weight_directions(
                 f"{float(mm['late_drift_all12']):.3f}",
                 f"{float(mm['proj_drifts_top4'][-1]):.3f}",
                 f"{float(mm['late_coherence']):.3f}",
+                f"{ang_r:.2f}°",
             ])
             row_colors.append([bg] * len(col_labels))
         tbl = ax_tbl.table(cellText=table_rows, colLabels=col_labels, cellColours=row_colors,
                            colColours=["#E2E8F0"] * len(col_labels), loc="center", cellLoc="center")
         tbl.auto_set_font_size(False)
-        tbl.set_fontsize(8.4)
+        tbl.set_fontsize(7.9)
         tbl.scale(1.0, 2.05)
         for (r_t, _), cell in tbl.get_celld().items():
             cell.set_edgecolor("#CBD5E1")
@@ -1122,6 +1504,10 @@ def plot_3d_weight_directions(
         handles.append(Line2D([0], [0], color=C_TOP4[slot], lw=2.1, marker=TOP4_MARKERS[slot], markersize=8.0,
                               markeredgecolor="white", label=f"C{cid} (n={train_counts[cid]:,}, {TOP4_SYMS[slot]})"))
     handles.append(Line2D([0], [0], color="#DC2626", lw=1.4, ls="--", label=f"R{target_round} Drift Hull"))
+    if has_goal_dir:
+        handles.append(Line2D([0], [0], color=C_GOAL, lw=2.0, ls="--", marker="*", markersize=11.0,
+                              markerfacecolor=C_GOAL, markeredgecolor="#0F172A",
+                              label=f"Ideal IID R{target_round} Goal Direction (★)"))
 
     fig.suptitle(f"{ds_title} — 3D Weight Directions (R{target_round})", fontsize=12.4, fontweight="bold", color="#0F172A", y=0.986)
     fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, 0.955), ncol=len(handles),
@@ -1132,6 +1518,110 @@ def plot_3d_weight_directions(
     print(f"Saved: {out_path}")
 
 
+def build_bn_payload_without_ideal(
+    part_dir: Path,
+    wd_data: dict,
+    out_dir: Path,
+) -> Optional[dict]:
+    """Build 3D BN-State trajectories directly from saved BN .npy files + R_end (u1, u2) coords."""
+    rounds = int(wd_data["rounds"])
+    snap_key = f"r{rounds}"
+    if snap_key not in wd_data.get("snapshots", {}):
+        return None
+    snap = wd_data["snapshots"][snap_key]
+    top4 = [int(c) for c in wd_data["top4_client_ids"]]
+    train_counts = wd_data["train_counts"]
+    n_clients = int(wd_data["num_clients"])
+
+    b0_path = part_dir / "fedavg" / "trajectory_3d" / "b0.npy"
+    if not b0_path.is_file():
+        return None
+    b0 = np.load(b0_path).astype(np.float64)
+    if b0.size == 0:
+        return None
+
+    # Uncentered PC1 of R_end Top-4 client BN deltas (b_k - b_0) across all 4 strategies
+    b_rows = []
+    for s_key, _ in STRAT_LIST:
+        cb_p = part_dir / s_key / "trajectory_3d" / "client_bs.npy"
+        if not cb_p.is_file():
+            return None
+        cb = np.load(cb_p).astype(np.float64)
+        for cid in top4:
+            b_rows.append(cb[cid, rounds] - b0)
+    B_all = np.stack(b_rows, axis=0)
+    _, sv, vt = np.linalg.svd(B_all, full_matrices=False)
+    u_bn = vt[0]
+    if float(np.mean(B_all @ u_bn)) < 0:
+        u_bn = -u_bn
+    bn_var_pct = float((sv[0] ** 2) / max(float(np.sum(sv ** 2)), 1e-12) * 100.0)
+
+    half = max(1, rounds // 2 + 1)
+    bn_methods: Dict[str, Any] = {}
+    for s_key, _ in STRAT_LIST:
+        tdir = part_dir / s_key / "trajectory_3d"
+        s_bs = np.load(tdir / "srv_bs.npy").astype(np.float64)
+        c_bs = np.load(tdir / "client_bs.npy").astype(np.float64)
+        c_bs_post = np.load(tdir / "client_bs_post.npy").astype(np.float64)
+
+        m_wd = snap["methods"][s_key]
+        g_wd = np.array(m_wd["global"], dtype=np.float64)
+        g3 = np.zeros((rounds + 1, 3), dtype=np.float64)
+        g3[:, 0] = g_wd[: rounds + 1, 0]
+        g3[:, 1] = g_wd[: rounds + 1, 1]
+        g3[:, 2] = (s_bs[: rounds + 1] - b0) @ u_bn
+
+        cs3_pre, cs3_post = {}, {}
+        for cid in top4:
+            c_wd = np.array(m_wd["clients"][cid], dtype=np.float64)
+            arr_pre = np.zeros((rounds + 1, 3), dtype=np.float64)
+            arr_post = np.zeros((rounds + 1, 3), dtype=np.float64)
+            arr_pre[:, 0] = c_wd[: rounds + 1, 0]
+            arr_pre[:, 1] = c_wd[: rounds + 1, 1]
+            arr_pre[:, 2] = (c_bs[cid, : rounds + 1] - b0) @ u_bn
+            arr_post[:, 0] = c_wd[: rounds + 1, 0]
+            arr_post[:, 1] = c_wd[: rounds + 1, 1]
+            arr_post[:, 2] = (c_bs_post[cid, : rounds + 1] - b0) @ u_bn
+            cs3_pre[str(cid)] = arr_pre.tolist()
+            cs3_post[str(cid)] = arr_post.tolist()
+
+        stats_s = m_wd["round_stats"]
+        st_e = stats_s[-1]
+        top4_acc = float(np.mean([st_e["client_accs_pct"][c] for c in top4]))
+        late_bn_shock = float(np.mean([st.get("bn_reset_shock", 0.0) for st in stats_s[half:]]))
+        bn_methods[s_key] = {
+            "global": g3.tolist(),
+            "clients_pre": cs3_pre,
+            "clients_post": cs3_post,
+            "mean_local_acc_pct": float(st_e["mean_local_acc_pct"]),
+            "mean_local_loss": float(st_e["mean_local_loss"]),
+            "top4_local_acc_pct": top4_acc,
+            "r_end_drift": float(st_e["mean_drift"]),
+            "late_drift_all12": float(m_wd["late_drift_all12"]),
+            "late_coherence": float(m_wd["late_coherence"]),
+            "late_bn_shock": late_bn_shock,
+        }
+
+    bn_payload = {
+        "dataset": wd_data["dataset"],
+        "img_size": int(wd_data.get("img_size", 128)),
+        "model": wd_data["model"],
+        "partition_mode": wd_data["partition_mode"],
+        "num_clients": n_clients,
+        "rounds": rounds,
+        "top4_client_ids": top4,
+        "train_counts": train_counts,
+        "has_ideal_goals": False,
+        "bn_var_pct": bn_var_pct,
+        "var_u2_pct": float(snap.get("var_u2_pct", 0.0)),
+        "goals": {},
+        "methods": bn_methods,
+    }
+    (out_dir / f"paths_bn_r{rounds}.json").write_text(json.dumps(bn_payload, indent=2), encoding="utf-8")
+    print(f"[BN-3D] Built 3D BN-State trajectories (without Ideal Goals; u_BN captures {bn_var_pct:.1f}% BN energy).", flush=True)
+    return bn_payload
+
+
 def plot_3d_bn_traj(bn_raw: dict, elev: int, azim: int, desc: str, out_path: Path) -> None:
     top4 = [int(c) for c in bn_raw["top4_client_ids"]]
     train_counts = bn_raw["train_counts"]
@@ -1139,31 +1629,39 @@ def plot_3d_bn_traj(bn_raw: dict, elev: int, azim: int, desc: str, out_path: Pat
     rounds = int(bn_raw["rounds"])
     n_clients = int(bn_raw["num_clients"])
     ds_title = _dataset_title(bn_raw["dataset"], int(bn_raw.get("img_size", 128)))
-    goals = {cid: np.array(bn_raw["goals"][str(cid)]) for cid in top4}
+    raw_goals = bn_raw.get("goals") or {}
+    has_goals = bool(raw_goals)
+    goals = {cid: np.array(raw_goals[str(cid)]) for cid in top4} if has_goals else {}
 
     all_pts = np.vstack(
-        list(goals.values())
+        (list(goals.values()) if has_goals else [])
         + [np.vstack([m["global"]] + [m["clients_pre"][str(cid)] for cid in top4]) for m in methods.values()]
     )
     x_min = min(-0.45, float(np.min(all_pts[:, 0])) - 0.3)
-    x_max = max(float(np.max(all_pts[:, 0])) * 1.24, 1.0)
+    x_max = max(float(np.max(all_pts[:, 0])) * (1.24 if has_goals else 1.18), 1.0)
     y_abs = max(abs(float(np.min(all_pts[:, 1]))), abs(float(np.max(all_pts[:, 1]))), 0.5)
-    y_lim = y_abs * 1.38
+    y_lim = y_abs * 1.32
     y_min, y_max = -y_lim, y_lim
-    z_min = min(-0.48, float(np.min(all_pts[:, 2])) - 0.3)
-    z_max = max(float(np.max(all_pts[:, 2])) * 1.18, 1.0)
+    z_data_max = max(float(np.max(all_pts[:, 2])), 1.0)
+    z_min = min(-0.08 * z_data_max, float(np.min(all_pts[:, 2])) - 0.05 * z_data_max)
+    z_max = z_data_max * 1.18
+    z_span = max(z_max - z_min, 1e-4)
 
     az_rad = np.radians(azim)
     rx, ry = -np.sin(az_rad), np.cos(az_rad)
-    gx_pole = float(goals[top4[0]][0])
-    sorted_by_gz = sorted(top4, key=lambda c: float(goals[c][2]))
-    z_lo_g = z_min + (0.35 if elev >= 38 else 0.25) * (z_max - z_min)
-    z_slots_g = np.linspace(z_lo_g, z_max * 0.96, len(top4))
-    goal_label_pos = {cid: (gx_pole + 0.85 * rx, 0.0 + 0.45 * ry, float(z_slots_g[i])) for i, cid in enumerate(sorted_by_gz)}
+    gx_pole = float(goals[top4[0]][0]) if has_goals else float(np.max(all_pts[:, 0]))
+    goal_label_pos = {}
+    if has_goals:
+        sorted_by_gz = sorted(top4, key=lambda c: float(goals[c][2]))
+        z_lo_g = z_min + (0.35 if elev >= 38 else 0.25) * z_span
+        z_slots_g = np.linspace(z_lo_g, z_max * 0.96, len(top4))
+        goal_label_pos = {cid: (gx_pole + 0.85 * rx, 0.0 + 0.45 * ry, float(z_slots_g[i])) for i, cid in enumerate(sorted_by_gz)}
 
     favg_g = np.array(methods["fedavg"]["global"])
     favg_cs = {cid: np.array(methods["fedavg"]["clients_pre"][str(cid)]) for cid in top4}
     ideal_g = np.array(methods["ideal_iid"]["global"]) if "ideal_iid" in methods else None
+    bn_var_pct = float(bn_raw.get("bn_var_pct", 0.0))
+    var_u2_pct = float(bn_raw.get("var_u2_pct", 0.0))
 
     fig = plt.figure(figsize=(18.4, 15.6), dpi=220)
     fig.patch.set_facecolor("white")
@@ -1189,7 +1687,7 @@ def plot_3d_bn_traj(bn_raw: dict, elev: int, azim: int, desc: str, out_path: Pat
         ax.set_axis_off()
         ax.view_init(elev=elev, azim=azim)
 
-        x_plane = max(gx_pole + 0.70, x_max * 0.85)
+        x_plane = max(gx_pole + 0.70, x_max * 0.85) if has_goals else x_max * 0.90
         y_plane = y_lim * 0.84
         px = [0.0, x_plane, x_plane, 0.0, 0.0]
         py = [-y_plane, -y_plane, y_plane, y_plane, -y_plane]
@@ -1198,16 +1696,18 @@ def plot_3d_bn_traj(bn_raw: dict, elev: int, azim: int, desc: str, out_path: Pat
             ax.plot([xt, xt], [-y_plane, y_plane], [0.0, 0.0], color="#E2E8F0", lw=0.75, ls=":", zorder=1)
         ax.plot([0.0, x_plane], [0.0, 0.0], [0.0, 0.0], color="#94A3B8", lw=1.2, ls="--", zorder=2)
 
-        add_arrow3d(ax, [0.0, 0.0, 0.0], [x_plane + 0.35, 0.0, 0.0], C_AXIS, lw=1.25, mut=10.0, alpha=0.88, zorder=3)
-        add_arrow3d(ax, [0.0, 0.0, 0.0], [0.0, y_plane + 0.22, 0.0], C_AXIS, lw=1.25, mut=10.0, alpha=0.88, zorder=3)
-        add_arrow3d(ax, [0.0, 0.0, 0.0], [0.0, -y_plane - 0.22, 0.0], C_AXIS, lw=1.25, mut=10.0, alpha=0.88, zorder=3)
-        ax.plot([0.0, 0.0], [0.0, 0.0], [z_min + 0.12, 0.0], color=C_AXIS, lw=1.05, alpha=0.65, zorder=3)
-        add_arrow3d(ax, [0.0, 0.0, 0.0], [0.0, 0.0, z_max - 0.06], C_AXIS, lw=1.25, mut=10.0, alpha=0.88, zorder=3)
+        add_arrow3d(ax, [0.0, 0.0, 0.0], [x_plane + 0.04 * x_max, 0.0, 0.0], C_AXIS, lw=1.25, mut=10.0, alpha=0.88, zorder=3)
+        add_arrow3d(ax, [0.0, 0.0, 0.0], [0.0, y_plane + 0.08 * y_lim, 0.0], C_AXIS, lw=1.25, mut=10.0, alpha=0.88, zorder=3)
+        add_arrow3d(ax, [0.0, 0.0, 0.0], [0.0, -y_plane - 0.08 * y_lim, 0.0], C_AXIS, lw=1.25, mut=10.0, alpha=0.88, zorder=3)
+        ax.plot([0.0, 0.0], [0.0, 0.0], [z_min + 0.02 * z_span, 0.0], color=C_AXIS, lw=1.05, alpha=0.65, zorder=3)
+        add_arrow3d(ax, [0.0, 0.0, 0.0], [0.0, 0.0, z_max - 0.02 * z_span], C_AXIS, lw=1.25, mut=10.0, alpha=0.88, zorder=3)
 
-        ax.text(x_plane + 0.45, -0.20, -0.15, "$x$ (Task Weight $u_1$)", fontsize=8.3, fontweight="bold", color="#334155", ha="left", va="top")
-        ax.text(-0.10, y_plane + 0.30, 0.04, "$+y$ (Skew Drift)", fontsize=7.9, fontweight="bold", color="#334155", ha="right", va="bottom")
-        ax.text(0.15, -y_plane - 0.30, -0.05, "$-y$", fontsize=7.9, fontweight="bold", color="#475569", ha="center", va="top")
-        ax.text(0.0, 0.0, z_max + 0.05, "$z$ (BN Layer State $u_{BN}$)", fontsize=8.4, fontweight="bold", color="#334155", ha="center", va="bottom")
+        y_lbl = "$+y$ (Skew Drift)" if has_goals else (f"$+y$ (Top-4 Drift $u_2$, {var_u2_pct:.0f}%)" if var_u2_pct > 0 else "$+y$ (Client Drift $u_2$)")
+        z_lbl = "$z$ (BN Layer State $u_{BN}$)" if (has_goals or bn_var_pct <= 0) else f"$z$ (BN Layer State $u_{{BN}}$, {bn_var_pct:.0f}%)"
+        ax.text(x_plane + 0.05 * x_max, -0.08 * y_lim, -0.03 * z_span, "$x$ (Task Weight $u_1$)", fontsize=8.3, fontweight="bold", color="#334155", ha="left", va="top")
+        ax.text(-0.02 * x_max, y_plane + 0.14 * y_lim, -0.04 * z_span, y_lbl, fontsize=7.9, fontweight="bold", color="#334155", ha="right", va="top")
+        ax.text(0.02 * x_max, -y_plane - 0.12 * y_lim, -0.01 * z_span, "$-y$", fontsize=7.9, fontweight="bold", color="#475569", ha="center", va="top")
+        ax.text(0.0, 0.0, z_max + 0.02 * z_span, z_lbl, fontsize=8.4, fontweight="bold", color="#334155", ha="center", va="bottom")
 
         if key != "fedavg":
             ax.plot(favg_g[:, 0], favg_g[:, 1], favg_g[:, 2], color="#94A3B8", lw=1.1, ls="--", alpha=0.40, zorder=5)
@@ -1219,19 +1719,19 @@ def plot_3d_bn_traj(bn_raw: dict, elev: int, azim: int, desc: str, out_path: Pat
             ax.scatter([ideal_g[-1, 0]], [ideal_g[-1, 1]], [ideal_g[-1, 2]],
                        marker="P", s=90, color=C_GOAL, edgecolors="white", lw=0.9, zorder=22, depthshade=False)
 
-        z_hi_g = max(float(g[2]) for g in goals.values())
-        ax.plot([gx_pole, gx_pole], [0.0, 0.0], [0.0, z_hi_g], color=C_GOAL, lw=1.35, ls=":", alpha=0.72, zorder=20)
-        ax.scatter([gx_pole], [0.0], [0.0], color=C_GOAL, s=24, alpha=0.60, zorder=20, depthshade=False)
-
-        for slot, cid in enumerate(top4):
-            g = goals[cid]
-            col = C_TOP4[slot]
-            ax.scatter([g[0]], [g[1]], [g[2]], marker="*", s=275, color=C_GOAL, edgecolors=col, lw=1.3, zorder=24 + slot * 0.1, depthshade=False)
-            lx, ly, lz = goal_label_pos[cid]
-            ax.plot([g[0], lx], [g[1], ly], [g[2], lz], color=col, ls="--", lw=0.9, alpha=0.78, zorder=23)
-            ax.text(lx, ly, lz, f"Ideal $G_{cid}^*$ ({g[0]:.2f}, 0.00, {g[2]:+.2f})",
-                    fontsize=7.2, fontweight="bold", color=C_GOAL, ha="left", va="center",
-                    bbox=dict(boxstyle="round,pad=0.20", facecolor="white", edgecolor=col, lw=0.95, alpha=0.96), zorder=28)
+        if has_goals:
+            z_hi_g = max(float(g[2]) for g in goals.values())
+            ax.plot([gx_pole, gx_pole], [0.0, 0.0], [0.0, z_hi_g], color=C_GOAL, lw=1.35, ls=":", alpha=0.72, zorder=20)
+            ax.scatter([gx_pole], [0.0], [0.0], color=C_GOAL, s=24, alpha=0.60, zorder=20, depthshade=False)
+            for slot, cid in enumerate(top4):
+                g = goals[cid]
+                col = C_TOP4[slot]
+                ax.scatter([g[0]], [g[1]], [g[2]], marker="*", s=275, color=C_GOAL, edgecolors=col, lw=1.3, zorder=24 + slot * 0.1, depthshade=False)
+                lx, ly, lz = goal_label_pos[cid]
+                ax.plot([g[0], lx], [g[1], ly], [g[2], lz], color=col, ls="--", lw=0.9, alpha=0.78, zorder=23)
+                ax.text(lx, ly, lz, f"Ideal $G_{cid}^*$ ({g[0]:.2f}, 0.00, {g[2]:+.2f})",
+                        fontsize=7.2, fontweight="bold", color=C_GOAL, ha="left", va="center",
+                        bbox=dict(boxstyle="round,pad=0.20", facecolor="white", edgecolor=col, lw=0.95, alpha=0.96), zorder=28)
 
         m = methods[key]
         g_pts = np.array(m["global"])
@@ -1245,19 +1745,24 @@ def plot_3d_bn_traj(bn_raw: dict, elev: int, azim: int, desc: str, out_path: Pat
             plot_curve(ax, c_pts, C_TOP4[slot], marker=TOP4_MARKERS[slot], lw=2.0, zorder=11 + slot)
             ax.plot([c_pts[-1, 0], c_pts[-1, 0]], [c_pts[-1, 1], c_pts[-1, 1]], [0.0, c_pts[-1, 2]],
                     color=C_TOP4[slot], lw=0.80, ls=":", alpha=0.45, zorder=6)
-            g = goals[cid]
-            ax.plot([c_pts[-1, 0], g[0]], [c_pts[-1, 1], g[1]], [c_pts[-1, 2], g[2]], color=C_ERR, lw=1.3, ls="--", alpha=0.72, zorder=19)
+            if has_goals:
+                g = goals[cid]
+                ax.plot([c_pts[-1, 0], g[0]], [c_pts[-1, 1], g[1]], [c_pts[-1, 2], g[2]], color=C_ERR, lw=1.3, ls="--", alpha=0.72, zorder=19)
 
         g_end = g_pts[-1]
-        gx_p, gy_p, gz_p = g_end[0] + 0.45, -y_plane * 1.10, z_min + 0.08 * (z_max - z_min)
+        gx_p, gy_p, gz_p = g_end[0] + 0.04 * x_max, -y_plane * 1.12, z_min + 0.06 * z_span
         ax.plot([g_end[0], gx_p], [g_end[1], gy_p], [g_end[2], gz_p], color=C_GLOB, lw=0.85, ls=":", alpha=0.72, zorder=22)
         ax.text(gx_p, gy_p, gz_p, f"Global ({g_end[0]:.2f}, {g_end[1]:+.2f}, {g_end[2]:+.2f})",
                 fontsize=7.0, fontweight="bold", color=C_GLOB, ha="center", va="center",
                 bbox=dict(boxstyle="round,pad=0.18", facecolor="white", edgecolor="#475569", lw=0.95, alpha=0.96), zorder=29)
 
         c_order_z = sorted(top4, key=lambda c: float(c_ends[c][2]))
-        shelf_zs = np.linspace(z_min + 0.35 * (z_max - z_min), z_max * 0.96, len(top4))
-        tx_left, ty_left = -0.55 * rx, -0.35 * ry
+        shelf_lo = 0.48 if (not has_goals and elev >= 28) else 0.38
+        shelf_zs = np.linspace(z_min + shelf_lo * z_span, z_max * 0.96, len(top4))
+        tx_left, ty_left = -0.06 * x_max * rx, -0.14 * y_lim * ry
+        if not has_goals:
+            # Place neat right-side or left-side callouts cleanly outside the trajectories
+            tx_left, ty_left = -0.05 * x_max * rx, -0.12 * y_lim * ry
         for rank_z, cid in enumerate(c_order_z):
             slot = top4.index(cid)
             col = C_TOP4[slot]
@@ -1269,18 +1774,26 @@ def plot_3d_bn_traj(bn_raw: dict, elev: int, azim: int, desc: str, out_path: Pat
                     bbox=dict(boxstyle="round,pad=0.17", facecolor="white", edgecolor=col, lw=0.9, alpha=0.96), zorder=29)
 
         ax.scatter([0.0], [0.0], [0.0], color="#1E293B", edgecolors="white", lw=1.6, s=100, zorder=30, depthshade=False)
-        ax.text(-0.30 * rx, -0.25 * ry, -0.30, "R0 Start", fontsize=7.8, fontweight="bold", color="#0F172A", ha="right", va="top", bbox=PILL, zorder=31)
+        ax.text(-0.04 * x_max * rx, -0.10 * y_lim * ry, -0.06 * z_span, "R0 Start", fontsize=7.8, fontweight="bold", color="#0F172A", ha="right", va="top", bbox=PILL, zorder=31)
 
-        dists = [float(np.linalg.norm(c_ends[cid] - goals[cid])) for cid in top4]
-        mean_d = float(np.mean(dists))
-        line1 = f"All-{n_clients} Local Acc = {m['mean_local_acc_pct']:.2f}% (Loss = {m['mean_local_loss']:.3f})  |  Top-4 Acc = {m['top4_local_acc_pct']:.2f}%  |  Global = {m.get('global_acc_pct', 0.0):.2f}%"
-        line2 = f"y (Skew) err = {m['y_err']:.2f}  |  BN err = {m['bn_err_pre']:.2f}  |  Mean Dist to Ideal Goals = {mean_d:.2f}  |  ||w - w*|| = {m['full_w_dist_to_ideal']:.2f}"
-        line3 = (
-            f"Dist to G*:  d(C{top4[0]},G{top4[0]}*)={dists[0]:.2f} | "
-            f"d(C{top4[1]},G{top4[1]}*)={dists[1]:.2f} | "
-            f"d(C{top4[2]},G{top4[2]}*)={dists[2]:.2f} | "
-            f"d(C{top4[3]},G{top4[3]}*)={dists[3]:.2f}"
-        )
+        if has_goals:
+            dists = [float(np.linalg.norm(c_ends[cid] - goals[cid])) for cid in top4]
+            mean_d = float(np.mean(dists))
+            line1 = f"All-{n_clients} Local Acc = {m['mean_local_acc_pct']:.2f}% (Loss = {m['mean_local_loss']:.3f})  |  Top-4 Acc = {m['top4_local_acc_pct']:.2f}%  |  Global = {m.get('global_acc_pct', 0.0):.2f}%"
+            line2 = f"y (Skew) err = {m['y_err']:.2f}  |  BN err = {m['bn_err_pre']:.2f}  |  Mean Dist to Ideal Goals = {mean_d:.2f}  |  ||w - w*|| = {m['full_w_dist_to_ideal']:.2f}"
+            line3 = (
+                f"Dist to G*:  d(C{top4[0]},G{top4[0]}*)={dists[0]:.2f} | "
+                f"d(C{top4[1]},G{top4[1]}*)={dists[1]:.2f} | "
+                f"d(C{top4[2]},G{top4[2]}*)={dists[2]:.2f} | "
+                f"d(C{top4[3]},G{top4[3]}*)={dists[3]:.2f}"
+            )
+        else:
+            line1 = f"All-{n_clients} Local Acc = {m['mean_local_acc_pct']:.2f}% (Loss = {m['mean_local_loss']:.3f})  |  Top-4 Acc = {m['top4_local_acc_pct']:.2f}%  |  R{rounds} Drift = {m['r_end_drift']:.3f}"
+            line2 = f"Late Drift = {m['late_drift_all12']:.3f}  |  BN Reset Shock = {m['late_bn_shock']:.2f}  |  Late Coherence = {m['late_coherence']:.3f}"
+            line3 = (
+                f"R{rounds} BN State z:  Global = {g_end[2]:+.2f} | "
+                + " | ".join(f"C{cid} = {c_ends[cid][2]:+.2f}" for cid in top4)
+            )
         ax.text2D(0.50, 0.968, title, transform=ax.transAxes, ha="center", va="top", fontsize=10.8, fontweight="bold", color="#0F172A")
         ax.text2D(0.50, 0.008, f"{line1}\n{line2}\n{line3}", transform=ax.transAxes, ha="center", va="bottom",
                   fontsize=7.4, fontweight="bold", color="#0F172A", linespacing=1.35, bbox=CARD)
@@ -1289,9 +1802,10 @@ def plot_3d_bn_traj(bn_raw: dict, elev: int, azim: int, desc: str, out_path: Pat
     for slot, cid in enumerate(top4):
         handles.append(Line2D([0], [0], color=C_TOP4[slot], lw=2.2, marker=TOP4_MARKERS[slot], markersize=8.0,
                               markeredgecolor="white", label=f"C{cid} (n={train_counts[cid]:,}, {TOP4_SYMS[slot]})"))
-    handles.append(Line2D([0], [0], marker="*", color="w", markerfacecolor=C_GOAL, markeredgecolor="#0F172A",
-                          markersize=14, label=f"Ideal Goals ($G_{top4[0]}^*, G_{top4[1]}^*, G_{top4[2]}^*, G_{top4[3]}^*$)"))
-    handles.append(Line2D([0], [0], color=C_ERR, lw=1.6, ls="--", label="Gap to Ideal Goals"))
+    if has_goals:
+        handles.append(Line2D([0], [0], marker="*", color="w", markerfacecolor=C_GOAL, markeredgecolor="#0F172A",
+                              markersize=14, label=f"Ideal Goals ($G_{top4[0]}^*, G_{top4[1]}^*, G_{top4[2]}^*, G_{top4[3]}^*$)"))
+        handles.append(Line2D([0], [0], color=C_ERR, lw=1.6, ls="--", label="Gap to Ideal Goals"))
     if ideal_g is not None:
         handles.append(Line2D([0], [0], color=C_GOAL, lw=1.9, ls=":", marker="P", markersize=7.5,
                               markeredgecolor="white", label="Ideal IID (FedAvg) Path"))
@@ -1299,7 +1813,7 @@ def plot_3d_bn_traj(bn_raw: dict, elev: int, azim: int, desc: str, out_path: Pat
 
     title_suffix = f" ({desc})" if desc else ""
     fig.suptitle(f"{ds_title} — 3D BN Trajectories (R{rounds}){title_suffix}", fontsize=12.4, fontweight="bold", color="#0F172A", y=0.992)
-    fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, 0.966), ncol=5 if ideal_g is not None else 4,
+    fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, 0.966), ncol=len(handles) if not has_goals else (5 if ideal_g is not None else 4),
                frameon=True, facecolor="#F8FAFC", edgecolor="#CBD5E1", fontsize=8.1)
     plt.subplots_adjust(left=0.01, right=0.99, bottom=0.020, top=0.900, wspace=0.02, hspace=0.12)
     fig.savefig(out_path, dpi=220)
@@ -1316,6 +1830,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--pca-block-size", type=int, default=32, help="Block size for low-RAM PCA Gram matrix.")
     p.add_argument("--keep-cache", action="store_true", help="Keep raw float32 .dat weight memmaps after PCA.")
     p.add_argument("--plots-only", action="store_true", help="Skip PCA/calibration and re-render plots from saved JSON/CSV.")
+    p.add_argument("--ideal-dir", type=Path, default=None, help="Optional separate folder containing an Ideal IID run.")
+    p.add_argument("--merge-ideal", action="store_true", help="Merge --ideal-dir into existing plots_3d artifacts using saved pca_basis_r*.npz.")
+    p.add_argument("--no-ideal-panel", action="store_true", help="Keep 2x2 layout (overlay Ideal Goal Direction ray without Panel 5).")
     return p.parse_args()
 
 
@@ -1359,12 +1876,23 @@ def main() -> None:
     ang_dir = out_dir / "angle_variants"
     ang_dir.mkdir(parents=True, exist_ok=True)
 
-    if args.plots_only:
+    if args.merge_ideal:
+        res = merge_ideal_into_existing_artifacts(
+            ds_dir=ds_dir,
+            partition_mode=partition,
+            out_dir=out_dir,
+            ideal_dir=args.ideal_dir,
+        )
+        wd_data = res["wd_data"]
+        bn_raw = res["bn_raw"]
+        stage_order = res["stage_order"]
+    elif args.plots_only:
+        _backfill_round_metrics_csv_cv(ds_dir / partition, out_dir)
         wd_files = sorted(out_dir.glob("client_weight_directions_r*.json"))
         wd_data = json.loads(wd_files[-1].read_text(encoding="utf-8"))
         rounds = int(wd_data["rounds"])
         bn_path = out_dir / f"paths_bn_r{rounds}.json"
-        bn_raw = json.loads(bn_path.read_text(encoding="utf-8")) if bn_path.exists() else None
+        bn_raw = json.loads(bn_path.read_text(encoding="utf-8")) if bn_path.exists() else build_bn_payload_without_ideal(ds_dir / partition, wd_data, out_dir)
         stage_order = list(wd_data.get("stage_order", ["Stem", "Early (B1-4)", "Mid (B5-8)", "Late (B9-12)", "Classifier"]))
     else:
         res = build_analysis_artifacts(
@@ -1373,6 +1901,7 @@ def main() -> None:
             out_dir=out_dir,
             pca_block_size=args.pca_block_size,
             keep_cache=args.keep_cache,
+            ideal_dir=args.ideal_dir,
         )
         wd_data = res["wd_data"]
         bn_raw = res["bn_raw"]
@@ -1380,15 +1909,24 @@ def main() -> None:
 
     rounds = int(wd_data["rounds"])
     ds_title = _dataset_title(wd_data["dataset"], int(wd_data.get("img_size", 128)))
+    show_ideal_panel = not args.no_ideal_panel
 
     plot_data_partitions(out_dir)
     plot_2d_convergence(out_dir, ds_title, rounds)
     plot_2d_bn_drift_analysis(out_dir, ds_title, rounds, stage_order)
 
     for target_r in wd_data.get("snapshot_rounds", [rounds]):
-        plot_3d_weight_directions(wd_data, out_dir, int(target_r), elev=23, azim=-118)
-    plot_3d_weight_directions(wd_data, out_dir, rounds, elev=34, azim=-108, out_override=ang_dir / f"wd_r{rounds}_elev34_azim-108.png")
-    plot_3d_weight_directions(wd_data, out_dir, rounds, elev=24, azim=-92, out_override=ang_dir / f"wd_r{rounds}_elev24_azim-92.png")
+        tr = int(target_r)
+        plot_3d_weight_directions(wd_data, out_dir, tr, elev=23, azim=-118, show_ideal_panel=show_ideal_panel)
+        snap_tr = wd_data["snapshots"].get(f"r{tr}", {})
+        if show_ideal_panel and ("ideal_iid" in snap_tr.get("methods", {}) or snap_tr.get("ideal_goal_end") is not None):
+            plot_3d_weight_directions(
+                wd_data, out_dir, tr, elev=23, azim=-118,
+                out_override=out_dir / f"3d_client_weight_directions_r{tr}_2x2_goal.png",
+                show_ideal_panel=False,
+            )
+    plot_3d_weight_directions(wd_data, out_dir, rounds, elev=34, azim=-108, out_override=ang_dir / f"wd_r{rounds}_elev34_azim-108.png", show_ideal_panel=show_ideal_panel)
+    plot_3d_weight_directions(wd_data, out_dir, rounds, elev=24, azim=-92, out_override=ang_dir / f"wd_r{rounds}_elev24_azim-92.png", show_ideal_panel=show_ideal_panel)
 
     if bn_raw is not None:
         plot_3d_bn_traj(bn_raw, 30, -114, "", out_dir / f"3d_trajectories_bn_r{rounds}.png")
