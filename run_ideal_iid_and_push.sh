@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 CONFIG="${1:-configs/study_organamnist_128_mobilenet.yaml}"
-IDEAL_NAME="${2:-organamnist_128_mobilenet_3d_Ideal_IID}"
+IDEAL_NAME="${2:-organamnist_128_mobilenet_3d_study_ideal_iid}"
 IDEAL_DIR="results/simulation/${IDEAL_NAME}"
 
 # Pick Python (.venv if available, else python3/python)
